@@ -1,0 +1,52 @@
+[package]
+name = "dataset-manager"
+version = "0.1.0"
+description = "A Tauri-powered React app for managing datasets"
+authors = ["Your Name <you@example.com>"]
+license = "MIT OR Apache-2.0"
+repository = ""
+edition = "2021"
+default-run = "dataset-manager"
+
+[lib]
+name = "dataset_manager_lib"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dataset-manager"
+path = "src/main.rs"
+
+[dependencies]
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-dialog = "2"
+tauri-plugin-updater = "2"
+tauri-plugin-process = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+walkdir = "2"
+image = { version = "0.24", features = ["jpeg", "png", "bmp", "gif", "tiff", "webp"] }
+rayon = "1.10"
+rand = "0.8"
+uuid = { version = "1", features = ["v4", "serde"] }
+chrono = { version = "0.4", features = ["serde"] }
+anyhow = "1"
+lazy_static = "1.4"
+quick-xml = { version = "0.31", features = ["serialize"] }
+urlencoding = "2.1"
+base64 = "0.21"
+parking_lot = "0.12"
+zip = { version = "0.6", default-features = false, features = ["deflate"] }
+arrow-array = "51"
+arrow-schema = "51"
+arrow-ipc = "51"
+parquet = { version = "51", default-features = false, features = ["arrow", "snap", "flate2", "zstd"] }
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
