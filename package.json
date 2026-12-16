@@ -4,7 +4,7 @@
   "private": true,
   "description": "A Tauri-powered React app for managing datasets",
   "author": "",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "scripts": {
     "dev": "vite",
     "build": "vite build",

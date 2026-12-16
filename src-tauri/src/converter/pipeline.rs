@@ -102,8 +102,15 @@ pub fn convert_dataset(
     };
 
     if export_zip {
-        let zip_name = format!("{}_{}.zip", ds_name, format_slug(&target_format));
-        let zip_path = base_output.join(zip_name);
+        // Never overwrite an existing archive: the user's earlier export (or an unrelated
+        // file) would be clobbered, and "undo" would then delete it.
+        let slug = format_slug(&target_format);
+        let mut zip_path = base_output.join(format!("{}_{}.zip", ds_name, slug));
+        let mut counter = 1usize;
+        while zip_path.exists() {
+            zip_path = base_output.join(format!("{}_{}_{}.zip", ds_name, slug, counter));
+            counter += 1;
+        }
         let zip_res = archive::zip_directory(&staging_dir, &zip_path);
         let _ = fs::remove_dir_all(&staging_dir);
         zip_res?;
@@ -119,4 +126,41 @@ pub fn convert_dataset(
         format: target_format,
         affected_files: image_count,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::formats::unified::DatasetInfo;
+
+    #[test]
+    fn zip_export_never_overwrites_existing_archive() {
+        let dir = std::env::temp_dir().join(format!("dm_conv_zip_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("dataset_yolo.zip");
+        fs::write(&existing, b"user archive").unwrap();
+
+        let ds = UnifiedDataset { info: DatasetInfo::default(), images: vec![], categories: vec![] };
+        let opts = ConvertOptions {
+            class_mapping: None,
+            normalize_coordinates: None,
+            output_dir: None,
+            export_zip: Some(true),
+        };
+        let res = convert_dataset(
+            ds,
+            DetectedFormat::YOLO { classes_file: None },
+            dir.to_string_lossy().to_string(),
+            opts,
+        )
+        .unwrap();
+
+        let kept = fs::read(&existing).unwrap();
+        let out = PathBuf::from(&res.output_path);
+        let out_exists = out.is_file();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(kept, b"user archive");
+        assert_ne!(out, existing);
+        assert!(out_exists);
+    }
 }

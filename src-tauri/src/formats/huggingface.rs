@@ -261,10 +261,16 @@ pub fn parse_huggingface_dataset(root: &Path, files: &[String]) -> Result<Unifie
                 }
 
                 let explicit_fname = fname_col.and_then(|c| get_string_value(c.as_ref(), row));
-                let mut file_name = explicit_fname
-                    .or_else(|| rel_path.as_ref().and_then(|p| Path::new(p).file_name().map(|s| s.to_string_lossy().to_string())))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| format!("hf_{:06}.{}", img_id, embedded_bytes.as_deref().map(guess_image_ext).unwrap_or("jpg")));
+                let fallback_name = format!("hf_{:06}.{}", img_id, embedded_bytes.as_deref().map(guess_image_ext).unwrap_or("jpg"));
+                // File names come from untrusted parquet/arrow columns: keep a single safe
+                // component so the cache write below cannot traverse out of `.hf_images`.
+                let mut file_name = crate::workspace::safe_path::sanitize_file_name(
+                    explicit_fname
+                        .or_else(|| rel_path.clone())
+                        .unwrap_or_default()
+                        .as_str(),
+                    &fallback_name,
+                );
 
                 let mut source_path = String::new();
                 let mut dims_from_bytes: Option<(u32, u32)> = None;

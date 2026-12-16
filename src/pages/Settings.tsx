@@ -48,7 +48,8 @@ function extractErrorMessage(err: unknown): string {
 }
 
 function isUnconfiguredPubkeyError(msg: string): boolean {
-  return /pubkey|public\s*key|minisign|not configured|empty.*key/i.test(msg);
+  // "not allowed" = the updater permission is withheld until a signing pubkey is configured.
+  return /pubkey|public\s*key|minisign|not configured|empty.*key|not allowed|permissions associated/i.test(msg);
 }
 
 function formatBytes(bytes: number): string {

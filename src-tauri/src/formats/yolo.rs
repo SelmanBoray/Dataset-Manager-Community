@@ -14,6 +14,9 @@ use walkdir::WalkDir;
 
 const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "bmp", "gif", "tif", "tiff", "webp"];
 
+/// Class ids / names indices below this bound are materialised as a dense 0..n range.
+const MAX_DENSE_CLASSES: usize = 10_000;
+
 #[derive(Debug, Default, Clone)]
 pub(crate) struct YoloYamlMeta {
     pub names: Vec<String>,
@@ -184,10 +187,34 @@ pub fn parse_yolo_dataset(
         }
     }
 
-    let category_count = ((max_class_id + 1) as usize).max(class_names.len()).max(1);
-    let categories: Vec<Category> = (0..category_count)
-        .map(|i| Category {
-            id: i as u64,
+    // Class ids come from untrusted label files: a line such as
+    // `18446744073709551615 0.5 0.5 0.1 0.1` must neither overflow nor make us allocate
+    // billions of categories. Ids up to MAX_DENSE_CLASSES stay contiguous (YOLO index
+    // semantics); larger ids get one category each.
+    let dense_max = if max_class_id < MAX_DENSE_CLASSES as u64 {
+        max_class_id
+    } else {
+        images
+            .iter()
+            .flat_map(|img| img.annotations.iter().map(|a| a.category_id))
+            .filter(|id| *id < MAX_DENSE_CLASSES as u64)
+            .max()
+            .unwrap_or(0)
+    };
+    let dense_count = (dense_max as usize + 1)
+        .max(class_names.len().min(MAX_DENSE_CLASSES))
+        .max(1);
+    let sparse_ids: std::collections::BTreeSet<u64> = images
+        .iter()
+        .flat_map(|img| img.annotations.iter().map(|a| a.category_id))
+        .filter(|id| *id >= dense_count as u64)
+        .collect();
+    let category_ids: Vec<u64> = (0..dense_count as u64).chain(sparse_ids).collect();
+    let categories: Vec<Category> = category_ids
+        .into_iter()
+        .map(|id| (id, id as usize))
+        .map(|(id, i)| Category {
+            id,
             name: class_names
                 .get(i)
                 .cloned()
@@ -596,7 +623,14 @@ pub(crate) fn parse_names_from_yaml(content: &str) -> Vec<String> {
     }
 
     if !names.is_empty() {
-        let max_idx = names.iter().filter_map(|(i, _)| *i).max().unwrap_or(0);
+        // Indices come from an untrusted data.yaml; `{99999999999: x}` must not allocate a
+        // giant vector (OOM abort) or overflow `max_idx + 1`.
+        let max_idx = names
+            .iter()
+            .filter_map(|(i, _)| *i)
+            .filter(|i| *i < MAX_DENSE_CLASSES)
+            .max()
+            .unwrap_or(0);
         let mut result = vec![String::new(); max_idx + 1];
         for (idx, name) in names {
             if let Some(i) = idx {
@@ -940,6 +974,36 @@ mod tests {
     fn write_test_image(path: &Path) {
         let img = image::RgbImage::from_pixel(100, 80, image::Rgb([128, 128, 128]));
         img.save(path).unwrap();
+    }
+
+    #[test]
+    fn huge_class_ids_do_not_overflow_or_exhaust_memory() {
+        let dir = std::env::temp_dir().join(format!("dm_yolo_huge_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("images")).unwrap();
+        fs::create_dir_all(dir.join("labels")).unwrap();
+        write_test_image(&dir.join("images").join("a.jpg"));
+        fs::write(
+            dir.join("labels").join("a.txt"),
+            "18446744073709551615 0.5 0.5 0.1 0.1\n4000000000 0.5 0.5 0.2 0.2\n1 0.5 0.5 0.1 0.1\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("data.yaml"),
+            "names:\n  0: cat\n  1: dog\n  99999999999: huge\n  18446744073709551615: max\n",
+        )
+        .unwrap();
+
+        let ds = parse_yolo_dataset(&dir, None, false).unwrap();
+        assert!(ds.categories.len() < 100, "categories: {}", ds.categories.len());
+        assert_eq!(ds.categories[0].name, "cat");
+        assert_eq!(ds.categories[1].name, "dog");
+        let ids: HashSet<u64> = ds.categories.iter().map(|c| c.id).collect();
+        let anns = &ds.images[0].annotations;
+        assert_eq!(anns.len(), 3);
+        for ann in anns {
+            assert!(ids.contains(&ann.category_id), "missing category {}", ann.category_id);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

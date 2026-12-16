@@ -47,16 +47,19 @@ pub fn parse_tfrecord_dataset(root: &Path, record_files: &[String]) -> Result<Un
             let width = parsed.width.unwrap_or(640).max(1);
             let height = parsed.height.unwrap_or(480).max(1);
             let img_id = images.len() as u64;
-            let file_name = parsed
-                .filename
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| format!("tfrecord_{}.jpg", img_id));
+            // `image/filename` is attacker-controlled: reduce it to a single safe component
+            // so it can never be used to write outside the cache dir (path traversal).
+            let file_name = crate::workspace::safe_path::sanitize_file_name(
+                parsed.filename.as_deref().unwrap_or(""),
+                &format!("tfrecord_{}.jpg", img_id),
+            );
 
             let mut source_path = String::new();
             if let Some(encoded) = parsed.encoded_image {
                 if !encoded.is_empty() {
                     fs::create_dir_all(&images_cache_dir)?;
-                    let out_img = images_cache_dir.join(&file_name);
+                    // Prefix with the record index so duplicate names do not overwrite each other.
+                    let out_img = images_cache_dir.join(format!("{:06}_{}", img_id, file_name));
                     let _ = fs::write(&out_img, &encoded);
                     source_path = out_img.to_string_lossy().to_string();
                 }
@@ -185,6 +188,9 @@ fn write_record<W: Write>(writer: &mut W, payload: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Upper bound for a single serialized `tf.train.Example` (a few encoded images at most).
+const MAX_RECORD_BYTES: u64 = 512 * 1024 * 1024;
+
 fn read_record<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>> {
     let mut len_bytes = [0u8; 8];
     match reader.read_exact(&mut len_bytes) {
@@ -199,9 +205,21 @@ fn read_record<R: Read>(reader: &mut R) -> Result<Option<Vec<u8>>> {
         return Err(anyhow!("Corrupted TFRecord length CRC"));
     }
 
-    let len = u64::from_le_bytes(len_bytes) as usize;
-    let mut payload = vec![0u8; len];
-    reader.read_exact(&mut payload)?;
+    let len = u64::from_le_bytes(len_bytes);
+    if len > MAX_RECORD_BYTES {
+        return Err(anyhow!(
+            "TFRecord entry too large ({} bytes, limit {})",
+            len,
+            MAX_RECORD_BYTES
+        ));
+    }
+    // Read through `take` instead of pre-allocating `len` bytes, so a forged length cannot
+    // allocate more memory than the file actually contains.
+    let mut payload = Vec::new();
+    reader.by_ref().take(len).read_to_end(&mut payload)?;
+    if payload.len() as u64 != len {
+        return Err(anyhow!("Truncated TFRecord entry"));
+    }
 
     let mut data_crc_bytes = [0u8; 4];
     reader.read_exact(&mut data_crc_bytes)?;
@@ -371,8 +389,9 @@ fn read_field<'a>(data: &'a [u8], pos: &mut usize) -> Option<(u32, u8, &'a [u8],
             Some((field_num, 0, &[], v))
         }
         2 => {
-            let len = read_varint(data, pos)? as usize;
-            if *pos + len > data.len() {
+            let len = usize::try_from(read_varint(data, pos)?).ok()?;
+            // `len` is untrusted: compare against the remaining bytes to avoid overflow.
+            if len > data.len().saturating_sub(*pos) {
                 return None;
             }
             let slice = &data[*pos..*pos + len];
@@ -578,5 +597,75 @@ mod tests {
         assert!((parsed.images[0].annotations[0].bbox.width - 20.0).abs() < 1e-3);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tfrecord_filename_cannot_escape_cache_dir() {
+        let dir = std::env::temp_dir().join(format!("dm_tfrec_trav_{}", uuid::Uuid::new_v4()));
+        let sandbox = dir.join("sandbox");
+        fs::create_dir_all(&sandbox).unwrap();
+        let img_path = dir.join("sample.jpg");
+        image::RgbImage::from_pixel(8, 8, image::Rgb([1, 2, 3])).save(&img_path).unwrap();
+
+        let names = ["../../escaped.jpg", "..\\..\\escaped2.jpg", "same.jpg", "same.jpg"];
+        let images = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| UnifiedImage {
+                id: i as u64,
+                file_name: name.to_string(),
+                width: 8,
+                height: 8,
+                annotations: vec![],
+                source_format: DetectedFormat::Unknown,
+                source_path: img_path.to_string_lossy().to_string(),
+            })
+            .collect();
+        let ds = UnifiedDataset { info: DatasetInfo::default(), images, categories: vec![] };
+        write_tfrecord(ds, &sandbox).unwrap();
+        let rec = sandbox.join("dataset.tfrecord");
+        let parsed = parse_tfrecord_dataset(&sandbox, &[rec.to_string_lossy().to_string()]).unwrap();
+        assert_eq!(parsed.images.len(), 4);
+
+        assert!(!dir.join("escaped.jpg").exists());
+        assert!(!dir.join("escaped2.jpg").exists());
+        let cache = sandbox.join(".tfrecord_images");
+        let mut seen = std::collections::HashSet::new();
+        for img in &parsed.images {
+            let p = Path::new(&img.source_path);
+            assert_eq!(p.parent(), Some(cache.as_path()), "{}", img.source_path);
+            assert!(!img.file_name.contains('/') && !img.file_name.contains('\\'));
+            assert!(seen.insert(img.source_path.clone()), "duplicate names must not collide");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tfrecord_forged_length_is_rejected_without_allocation() {
+        let len_bytes = u64::MAX.to_le_bytes();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&len_bytes);
+        buf.extend_from_slice(&masked_crc32c(&len_bytes).to_le_bytes());
+        buf.extend_from_slice(&[0u8; 16]);
+        assert!(read_record(&mut std::io::Cursor::new(buf)).is_err());
+
+        let len_bytes = 1000u64.to_le_bytes();
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&len_bytes);
+        buf.extend_from_slice(&masked_crc32c(&len_bytes).to_le_bytes());
+        buf.extend_from_slice(&[0u8; 10]);
+        assert!(read_record(&mut std::io::Cursor::new(buf)).is_err());
+    }
+
+    #[test]
+    fn protobuf_length_overflow_does_not_panic() {
+        // field 1, wire type 2, length = u64::MAX (10-byte varint), then a few bytes
+        let mut data = vec![0x0A];
+        data.extend_from_slice(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01]);
+        data.extend_from_slice(&[1, 2, 3]);
+        let mut pos = 0;
+        assert!(read_field(&data, &mut pos).is_none());
+        let _ = decode_example(&data);
+        let _ = decode_bytes_list(&data);
     }
 }

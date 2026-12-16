@@ -27,6 +27,10 @@ pub fn split_dataset_to_dir(
     config: SplitConfig,
     output_dir: &Path,
 ) -> Result<SplitResult> {
+    validate_split_ratios(&config.ratios)?;
+    if dataset.images.is_empty() {
+        return Err(anyhow::anyhow!("Dataset contains no images to split"));
+    }
     fs::create_dir_all(output_dir)?;
 
     let mut rng = StdRng::seed_from_u64(config.seed);
@@ -311,6 +315,42 @@ fn find_group_dominant_class(dataset: &UnifiedDataset, group: &[usize]) -> u64 {
         .unwrap_or(0)
 }
 
+/// Tolerance on train + val + test (same as the recipe validator and the MCP split tool).
+const RATIO_SUM_TOLERANCE: f32 = 0.01;
+
+/// Each ratio must be a finite number in [0, 1] and they must sum to 1 (within tolerance).
+pub fn validate_split_ratios(ratios: &SplitRatios) -> Result<()> {
+    let vals = [ratios.train, ratios.val, ratios.test];
+    if vals.iter().any(|v| !v.is_finite() || *v < 0.0 || *v > 1.0) {
+        return Err(anyhow::anyhow!(
+            "Split ratios (train, val, test) must be finite numbers between 0 and 1"
+        ));
+    }
+    let sum: f32 = vals.iter().sum();
+    if (sum - 1.0).abs() > RATIO_SUM_TOLERANCE {
+        return Err(anyhow::anyhow!(
+            "Split ratios (train + val + test) must sum to 1.0 (got {:.4})",
+            sum
+        ));
+    }
+    Ok(())
+}
+
+/// Train/val cut points for `len` items, always within `0..=len` (never panics on slicing,
+/// even for ratios that slipped past validation, e.g. a sum slightly above 1 or NaN).
+fn split_points(len: usize, ratios: &SplitRatios) -> (usize, usize) {
+    let part = |r: f32| -> usize {
+        if r.is_finite() && r > 0.0 {
+            ((len as f64 * r as f64) as usize).min(len)
+        } else {
+            0
+        }
+    };
+    let train_end = part(ratios.train);
+    let val_end = train_end.saturating_add(part(ratios.val)).min(len);
+    (train_end, val_end)
+}
+
 fn random_split(
     dataset: &UnifiedDataset,
     ratios: &SplitRatios,
@@ -319,8 +359,7 @@ fn random_split(
     let mut indices: Vec<usize> = (0..dataset.images.len()).collect();
     indices.shuffle(rng);
 
-    let train_end = (dataset.images.len() as f32 * ratios.train) as usize;
-    let val_end = train_end + (dataset.images.len() as f32 * ratios.val) as usize;
+    let (train_end, val_end) = split_points(dataset.images.len(), ratios);
 
     Ok((
         indices[..train_end].to_vec(),
@@ -347,8 +386,7 @@ fn stratified_split(
 
     for (_, mut indices) in class_groups {
         indices.shuffle(rng);
-        let train_end = (indices.len() as f32 * ratios.train) as usize;
-        let val_end = train_end + (indices.len() as f32 * ratios.val) as usize;
+        let (train_end, val_end) = split_points(indices.len(), ratios);
 
         train.extend(&indices[..train_end]);
         val.extend(&indices[train_end..val_end]);
@@ -386,8 +424,7 @@ fn split_by_source(
 
     for (_, mut indices) in source_groups {
         indices.shuffle(rng);
-        let train_end = (indices.len() as f32 * ratios.train) as usize;
-        let val_end = train_end + (indices.len() as f32 * ratios.val) as usize;
+        let (train_end, val_end) = split_points(indices.len(), ratios);
 
         train.extend(&indices[..train_end]);
         val.extend(&indices[train_end..val_end]);
@@ -490,6 +527,88 @@ fn generate_split_info(
 mod tests {
     use super::*;
     use crate::formats::unified::{BBox, Category, DatasetInfo, UnifiedAnnotation, UnifiedImage};
+
+    fn ratios(train: f32, val: f32, test: f32) -> SplitRatios {
+        SplitRatios { train, val, test }
+    }
+
+    fn fileless_dataset(n: usize) -> UnifiedDataset {
+        UnifiedDataset {
+            info: DatasetInfo::default(),
+            images: (0..n)
+                .map(|i| UnifiedImage {
+                    id: i as u64,
+                    file_name: format!("{i}.jpg"),
+                    width: 10,
+                    height: 10,
+                    annotations: vec![],
+                    source_format: DetectedFormat::YOLO { classes_file: None },
+                    source_path: format!("/nonexistent/src{}/images/{i}.jpg", i % 3),
+                })
+                .collect(),
+            categories: vec![],
+        }
+    }
+
+    #[test]
+    fn split_ratio_validation_rejects_bad_values() {
+        for r in [
+            ratios(f32::NAN, 0.0, 1.0),
+            ratios(f32::INFINITY, 0.0, 0.0),
+            ratios(-0.2, 0.6, 0.6),
+            ratios(1.5, -0.5, 0.0),
+            ratios(0.5, 0.5, 0.5),
+            ratios(0.1, 0.1, 0.1),
+            ratios(0.0, 0.0, 0.0),
+        ] {
+            assert!(validate_split_ratios(&r).is_err(), "{r:?} must be rejected");
+        }
+        assert!(validate_split_ratios(&ratios(0.7, 0.2, 0.1)).is_ok());
+        assert!(validate_split_ratios(&ratios(1.0, 0.0, 0.0)).is_ok());
+        assert!(validate_split_ratios(&ratios(0.7, 0.15, 0.15)).is_ok());
+    }
+
+    #[test]
+    fn split_rejects_empty_dataset_and_bad_ratios_without_writing() {
+        let dir = std::env::temp_dir().join(format!("dm_split_reject_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mk = |r: SplitRatios| SplitConfig {
+            ratios: r,
+            strategy: "Random".to_string(),
+            output_formats: vec![DetectedFormat::YOLO { classes_file: None }],
+            seed: 1,
+            similarity_aware: false,
+            similarity_hamming: None,
+        };
+        assert!(split_dataset_to_dir(fileless_dataset(0), mk(ratios(0.8, 0.1, 0.1)), &dir).is_err());
+        assert!(split_dataset_to_dir(fileless_dataset(5), mk(ratios(2.0, 0.0, 0.0)), &dir).is_err());
+        assert!(split_dataset_to_dir(fileless_dataset(5), mk(ratios(f32::NAN, 0.5, 0.5)), &dir).is_err());
+        assert!(!dir.exists(), "rejected splits must not create the output folder");
+    }
+
+    #[test]
+    fn split_points_never_exceed_len() {
+        // Sum slightly above 1 (inside tolerance) and unvalidated extremes must not panic.
+        let mut rng = StdRng::seed_from_u64(9);
+        for r in [
+            ratios(0.6, 0.405, 0.0),
+            ratios(5.0, 5.0, 0.0),
+            ratios(f32::NAN, f32::INFINITY, 0.0),
+            ratios(-1.0, 0.5, 0.5),
+        ] {
+            for n in [0usize, 1, 7, 1000] {
+                let (t, v) = split_points(n, &r);
+                assert!(t <= v && v <= n, "{r:?} n={n} -> ({t},{v})");
+            }
+            let ds = fileless_dataset(1000);
+            let (a, b, c) = random_split(&ds, &r, &mut rng).unwrap();
+            assert_eq!(a.len() + b.len() + c.len(), 1000);
+            let (a, b, c) = stratified_split(&ds, &r, &mut rng).unwrap();
+            assert_eq!(a.len() + b.len() + c.len(), 1000);
+            let (a, b, c) = split_by_source(&ds, &r, &mut rng).unwrap();
+            assert_eq!(a.len() + b.len() + c.len(), 1000);
+        }
+    }
 
     #[test]
     fn split_writes_files_with_clean_format_dir() {

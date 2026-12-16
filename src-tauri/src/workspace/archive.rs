@@ -81,9 +81,39 @@ pub fn extract_zip_archive(zip_path: &Path) -> Result<PathBuf> {
     }
     fs::create_dir_all(&extract_root)?;
 
+    if let Err(e) = extract_zip_into(zip_path, &extract_root, MAX_EXTRACT_TOTAL_BYTES, MAX_EXTRACT_ENTRIES) {
+        // Do not leave a half-extracted (or bomb-filled) directory behind.
+        let _ = fs::remove_dir_all(&extract_root);
+        return Err(e);
+    }
+
+    fs::write(&marker, b"ok")?;
+    Ok(unwrap_single_subdir(&extract_root))
+}
+
+/// Upper bound on the total uncompressed bytes written while extracting one archive
+/// (zip-bomb / disk-fill protection; large enough for real datasets).
+pub const MAX_EXTRACT_TOTAL_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+/// Upper bound on the number of entries extracted from one archive.
+pub const MAX_EXTRACT_ENTRIES: usize = 2_000_000;
+
+fn extract_zip_into(
+    zip_path: &Path,
+    extract_root: &Path,
+    max_total_bytes: u64,
+    max_entries: usize,
+) -> Result<()> {
     let file = File::open(zip_path).with_context(|| format!("Failed to open {}", zip_path.display()))?;
     let mut archive = ZipArchive::new(file).with_context(|| "Invalid ZIP archive")?;
+    if archive.len() > max_entries {
+        return Err(anyhow!(
+            "ZIP archive has too many entries ({} > {})",
+            archive.len(),
+            max_entries
+        ));
+    }
 
+    let mut total_written: u64 = 0;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
         let raw_name = entry.name().to_string();
@@ -95,7 +125,7 @@ pub fn extract_zip_archive(zip_path: &Path) -> Result<PathBuf> {
         let enclosed = entry.enclosed_name().ok_or_else(|| {
             anyhow!("Unsafe path in ZIP archive (Zip-Slip blocked): {}", raw_name)
         })?;
-        let out_path = extract_root.join(enclosed);
+        let out_path = extract_root.join(&enclosed);
 
         if entry.is_dir() || raw_name.ends_with('/') || raw_name.ends_with('\\') {
             fs::create_dir_all(&out_path)?;
@@ -104,12 +134,19 @@ pub fn extract_zip_archive(zip_path: &Path) -> Result<PathBuf> {
                 fs::create_dir_all(p)?;
             }
             let mut out_file = File::create(&out_path)?;
-            io::copy(&mut entry, &mut out_file)?;
+            // Never trust the declared size in the header: cap what is actually inflated.
+            let remaining = max_total_bytes.saturating_sub(total_written);
+            let written = io::copy(&mut (&mut entry).take(remaining.saturating_add(1)), &mut out_file)?;
+            total_written = total_written.saturating_add(written);
+            if total_written > max_total_bytes {
+                return Err(anyhow!(
+                    "ZIP archive expands beyond the {} byte limit (possible zip bomb)",
+                    max_total_bytes
+                ));
+            }
         }
     }
-
-    fs::write(&marker, b"ok")?;
-    Ok(unwrap_single_subdir(&extract_root))
+    Ok(())
 }
 
 fn unwrap_single_subdir(dir: &Path) -> PathBuf {
@@ -202,6 +239,49 @@ mod tests {
         let p = std::env::temp_dir().join(format!("dm_arch_{}_{}", tag, uuid::Uuid::new_v4()));
         fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn zip_extraction_enforces_size_and_entry_limits() {
+        let tmp = test_temp_dir("limits");
+        let src = tmp.join("dataset");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.bin"), vec![0u8; 10_000]).unwrap();
+        fs::write(src.join("b.bin"), vec![0u8; 10_000]).unwrap();
+        let zip_path = tmp.join("bomb.zip");
+        zip_directory(&src, &zip_path).unwrap();
+
+        let out = tmp.join("out_size");
+        fs::create_dir_all(&out).unwrap();
+        assert!(extract_zip_into(&zip_path, &out, 15_000, 100).is_err());
+
+        let out = tmp.join("out_entries");
+        fs::create_dir_all(&out).unwrap();
+        assert!(extract_zip_into(&zip_path, &out, u64::MAX, 1).is_err());
+
+        let out = tmp.join("out_ok");
+        fs::create_dir_all(&out).unwrap();
+        extract_zip_into(&zip_path, &out, 20_000, 100).unwrap();
+        assert_eq!(fs::metadata(out.join("a.bin")).unwrap().len(), 10_000);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn zip_slip_entries_are_rejected() {
+        let tmp = test_temp_dir("slip");
+        let zip_path = tmp.join("slip.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut w = ZipWriter::new(f);
+            let opts = FileOptions::default().compression_method(CompressionMethod::Stored);
+            w.start_file("../evil.txt", opts).unwrap();
+            w.write_all(b"pwned").unwrap();
+            w.finish().unwrap();
+        }
+        assert!(extract_zip_archive(&zip_path).is_err());
+        assert!(!tmp.join("evil.txt").exists());
+        assert!(!tmp.join(".dm_extracted").join("evil.txt").exists());
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]

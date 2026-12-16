@@ -17,7 +17,87 @@ pub struct AugmentResult {
 const PREVIEW_VARIANTS: usize = 3;
 const PREVIEW_DEFAULT_SEED: u64 = 42;
 
+/// Upper bound on operations per pipeline (same as the recipe validator's MAX_AUGMENT_OPS).
+pub const MAX_AUGMENT_OPS: usize = 32;
+
+const ROTATE_DEGREES_RANGE: (f64, f64) = (-360.0, 360.0);
+const FACTOR_RANGE: (f64, f64) = (0.0, 10.0);
+const NOISE_STD_RANGE: (f64, f64) = (0.0, 255.0);
+const BLUR_SIGMA_RANGE: (f64, f64) = (0.0, 50.0);
+
+fn numeric_param_range(op_type: &str) -> Option<(&'static str, (f64, f64))> {
+    match op_type {
+        "Rotate" => Some(("degrees", ROTATE_DEGREES_RANGE)),
+        "Brightness" | "Contrast" => Some(("factor", FACTOR_RANGE)),
+        "Noise" => Some(("std", NOISE_STD_RANGE)),
+        "Blur" => Some(("sigma", BLUR_SIGMA_RANGE)),
+        _ => None,
+    }
+}
+
+/// Rejects pipelines whose parameters could panic the sampler (NaN/inf ranges; release builds
+/// abort on panic) or make a single image take unbounded time/memory (huge blur sigma, op count).
+/// Limits mirror the recipe validator so the direct (UI/MCP) path and recipes agree.
+pub fn validate_augment_pipeline(pipeline: &AugmentPipeline) -> Result<()> {
+    if pipeline.operations.len() > MAX_AUGMENT_OPS {
+        return Err(anyhow!(
+            "Too many augmentation operations: {} (at most {} allowed)",
+            pipeline.operations.len(),
+            MAX_AUGMENT_OPS
+        ));
+    }
+    for (idx, op) in pipeline.operations.iter().enumerate() {
+        let n = idx + 1;
+        if !matches!(
+            op.op_type.as_str(),
+            "Rotate" | "Flip" | "Brightness" | "Contrast" | "Noise" | "Blur"
+        ) {
+            return Err(anyhow!(
+                "Operation #{n}: unsupported augmentation type '{}'",
+                op.op_type
+            ));
+        }
+        if !op.probability.is_finite() || !(0.0..=1.0).contains(&op.probability) {
+            return Err(anyhow!(
+                "Operation #{n} ({}): probability must be between 0 and 1 (got {})",
+                op.op_type,
+                op.probability
+            ));
+        }
+        if let Some((key, (min, max))) = numeric_param_range(&op.op_type) {
+            match op.params.get(key) {
+                None | Some(serde_json::Value::Null) => {}
+                Some(v) => {
+                    let value = v.as_f64().ok_or_else(|| {
+                        anyhow!("Operation #{n} ({}): '{key}' must be a number", op.op_type)
+                    })?;
+                    if !value.is_finite() || value < min || value > max {
+                        return Err(anyhow!(
+                            "Operation #{n} ({}): '{key}' must be between {min} and {max} (got {value})",
+                            op.op_type
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads a numeric parameter, falling back to `default` for missing/non-finite values and
+/// clamping into `range`. Second line of defence behind `validate_augment_pipeline`.
+fn bounded_param(op: &AugmentOp, key: &str, default: f64, range: (f64, f64)) -> f32 {
+    let v = op
+        .params
+        .get(key)
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+        .unwrap_or(default);
+    v.clamp(range.0, range.1) as f32
+}
+
 pub fn preview_augmentation(image_path: &str, pipeline: AugmentPipeline) -> Result<Vec<String>> {
+    validate_augment_pipeline(&pipeline)?;
     let clean = image_path.strip_prefix("file://").unwrap_or(image_path);
     let img = image::open(clean)?;
     let mut results = Vec::new();
@@ -48,6 +128,7 @@ pub fn run_augmentation(
     pipeline: AugmentPipeline,
     output_dir: String,
 ) -> Result<AugmentResult> {
+    validate_augment_pipeline(&pipeline)?;
     if dataset.images.is_empty() {
         return Err(anyhow!("Dataset contains no images to augment"));
     }
@@ -158,12 +239,7 @@ fn apply_augment_op(
 ) -> Result<DynamicImage> {
     match op.op_type.as_str() {
         "Rotate" => {
-            let degrees = op
-                .params
-                .get("degrees")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(10.0)
-                .abs() as f32;
+            let degrees = bounded_param(op, "degrees", 10.0, ROTATE_DEGREES_RANGE).abs();
             if degrees <= f32::EPSILON {
                 return Ok(img);
             }
@@ -188,7 +264,7 @@ fn apply_augment_op(
             Ok(result)
         }
         "Brightness" => {
-            let raw = op.params.get("factor").and_then(|v| v.as_f64()).unwrap_or(1.2) as f32;
+            let raw = bounded_param(op, "factor", 1.2, FACTOR_RANGE);
             let delta = (raw - 1.0).abs();
             if delta <= f32::EPSILON {
                 return Ok(img);
@@ -204,7 +280,7 @@ fn apply_augment_op(
             Ok(img.brighten(amount.clamp(-255, 255)))
         }
         "Contrast" => {
-            let raw = op.params.get("factor").and_then(|v| v.as_f64()).unwrap_or(1.2) as f32;
+            let raw = bounded_param(op, "factor", 1.2, FACTOR_RANGE);
             let delta = (raw - 1.0).abs();
             if delta <= f32::EPSILON {
                 return Ok(img);
@@ -214,19 +290,14 @@ fn apply_augment_op(
             Ok(img.adjust_contrast(c))
         }
         "Noise" => {
-            let std = op
-                .params
-                .get("std")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(10.0)
-                .abs() as f32;
+            let std = bounded_param(op, "std", 10.0, NOISE_STD_RANGE);
             if std <= f32::EPSILON {
                 return Ok(img);
             }
             Ok(add_noise(img, std, rng))
         }
         "Blur" => {
-            let sigma = op.params.get("sigma").and_then(|v| v.as_f64()).unwrap_or(1.5) as f32;
+            let sigma = bounded_param(op, "sigma", 1.5, BLUR_SIGMA_RANGE);
             if sigma <= 0.0 {
                 return Ok(img);
             }
@@ -594,6 +665,84 @@ mod tests {
                 probability: 1.0,
             };
             let _ = apply_augment_op(img.clone(), &mut anns, &op, &mut rng).unwrap();
+        }
+    }
+
+    fn single_op(op_type: &str, key: &str, val: serde_json::Value, probability: f32) -> AugmentPipeline {
+        let mut params = HashMap::new();
+        params.insert(key.to_string(), val);
+        AugmentPipeline {
+            operations: vec![AugmentOp { op_type: op_type.to_string(), params, probability }],
+            seed: Some(1),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_and_non_numeric_params() {
+        for (op_type, key, val) in [
+            ("Rotate", "degrees", serde_json::json!(1e30)),
+            ("Rotate", "degrees", serde_json::json!(-361.0)),
+            ("Brightness", "factor", serde_json::json!(-0.5)),
+            ("Brightness", "factor", serde_json::json!(1e300)),
+            ("Contrast", "factor", serde_json::json!(11.0)),
+            ("Noise", "std", serde_json::json!(-1.0)),
+            ("Noise", "std", serde_json::json!(1e20)),
+            ("Blur", "sigma", serde_json::json!(1e9)),
+            ("Blur", "sigma", serde_json::json!("big")),
+        ] {
+            let p = single_op(op_type, key, val.clone(), 1.0);
+            assert!(validate_augment_pipeline(&p).is_err(), "{op_type} {key}={val} must be rejected");
+        }
+        for prob in [f32::NAN, f32::INFINITY, -0.1, 1.5] {
+            let p = single_op("Flip", "horizontal", serde_json::json!(true), prob);
+            assert!(validate_augment_pipeline(&p).is_err(), "probability {prob} must be rejected");
+        }
+        let unknown = single_op("Explode", "x", serde_json::json!(1), 1.0);
+        assert!(validate_augment_pipeline(&unknown).is_err());
+
+        let mut many = single_op("Flip", "horizontal", serde_json::json!(true), 1.0);
+        many.operations = vec![many.operations[0].clone(); MAX_AUGMENT_OPS + 1];
+        assert!(validate_augment_pipeline(&many).is_err());
+
+        assert!(validate_augment_pipeline(&all_ops_pipeline()).is_ok());
+        let null_param = single_op("Blur", "sigma", serde_json::Value::Null, 0.0);
+        assert!(validate_augment_pipeline(&null_param).is_ok());
+    }
+
+    #[test]
+    fn direct_paths_reject_bad_params_before_touching_files() {
+        let dir = temp_dir("badparams");
+        let _ = fs::remove_dir_all(&dir);
+        let dataset = build_dataset(&dir);
+        let image_path = dataset.images[0].source_path.clone();
+        let bad = single_op("Noise", "std", serde_json::json!(1e300), 1.0);
+        assert!(preview_augmentation(&image_path, bad.clone()).is_err());
+        let out = dir.join("augout_bad");
+        assert!(run_augmentation(dataset, bad, out.to_string_lossy().to_string()).is_err());
+        assert!(!out.exists(), "no output folder may be created for a rejected pipeline");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn apply_op_clamps_extreme_values_without_panicking() {
+        // Bypasses the validator: apply_augment_op must still never panic on hostile params.
+        let img = DynamicImage::ImageRgb8(RgbImage::from_pixel(8, 8, Rgb([50, 50, 50])));
+        let mut rng = StdRng::seed_from_u64(3);
+        let mut anns = Vec::new();
+        for (op_type, key, val) in [
+            ("Rotate", "degrees", serde_json::json!(1e300)),
+            ("Rotate", "degrees", serde_json::json!(-1e300)),
+            ("Brightness", "factor", serde_json::json!(1e300)),
+            ("Brightness", "factor", serde_json::json!(-1e300)),
+            ("Contrast", "factor", serde_json::json!(1e300)),
+            ("Noise", "std", serde_json::json!(1e300)),
+            ("Noise", "std", serde_json::json!(-1e300)),
+            ("Blur", "sigma", serde_json::json!(1e300)),
+            ("Blur", "sigma", serde_json::json!("NaN")),
+        ] {
+            let p = single_op(op_type, key, val, 1.0);
+            let out = apply_augment_op(img.clone(), &mut anns, &p.operations[0], &mut rng).unwrap();
+            assert_eq!((out.width(), out.height()), (8, 8));
         }
     }
 }

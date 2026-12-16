@@ -136,13 +136,14 @@ pub async fn convert_format(
     options: ConvertOptions,
 ) -> Result<OperationResult, String> {
     let source = resolve_dataset(source)?;
-    let output_dir = options.output_dir.as_ref().map(|s| s.clone()).unwrap_or_else(|| {
-        std::env::current_dir()
-            .unwrap()
+    let output_dir = match options.output_dir.as_ref().filter(|s| !s.trim().is_empty()) {
+        Some(dir) => dir.clone(),
+        None => std::env::current_dir()
+            .map_err(|e| e.to_string())?
             .join("exports")
             .to_string_lossy()
-            .to_string()
-    });
+            .to_string(),
+    };
 
     let source_root = source.info.path.clone();
     let dir_existed = Path::new(&output_dir).exists();
@@ -474,9 +475,16 @@ fn build_cached_thumbnail(path_str: &str, size: u32, cache_dir: &Path) -> Result
     ))
 }
 
+/// Largest thumbnail edge we render; bigger requests would upscale and can exhaust memory.
+const MAX_THUMBNAIL_SIZE: u32 = 1024;
+
+fn clamp_thumbnail_size(max_size: Option<u32>) -> u32 {
+    max_size.unwrap_or(256).clamp(1, MAX_THUMBNAIL_SIZE)
+}
+
 #[command]
 pub async fn generate_thumbnail(image_path: String, max_size: Option<u32>) -> Result<String, String> {
-    let size = max_size.unwrap_or(256).max(1);
+    let size = clamp_thumbnail_size(max_size);
     tokio::task::spawn_blocking(move || {
         let cache_dir = std::env::temp_dir().join("dataset-manager-thumbs");
         let _ = std::fs::create_dir_all(&cache_dir);
@@ -488,7 +496,7 @@ pub async fn generate_thumbnail(image_path: String, max_size: Option<u32>) -> Re
 
 #[command]
 pub async fn generate_thumbnails_batch(image_paths: Vec<String>, max_size: Option<u32>) -> Result<Vec<String>, String> {
-    let size = max_size.unwrap_or(256).max(1);
+    let size = clamp_thumbnail_size(max_size);
     tokio::task::spawn_blocking(move || {
         let cache_dir = std::env::temp_dir().join("dataset-manager-thumbs");
         let _ = std::fs::create_dir_all(&cache_dir);
@@ -716,6 +724,62 @@ fn compute_dataset_health(dataset: &UnifiedDataset) -> DatasetHealthReport {
     }
 }
 
+/// Removes an image and its sidecar label from disk.
+///
+/// `source_path` is derived from untrusted annotation files (COCO `file_name`, Label Studio
+/// URLs, ...), so only files that really are images are deleted, and sidecar labels are
+/// only removed for formats that use them and only inside the dataset root. This keeps a
+/// crafted dataset from turning "delete image" into "delete any file the user owns".
+fn delete_image_files(root: &Path, item: &crate::formats::unified::UnifiedImage) -> Result<(), String> {
+    use crate::workspace::safe_path::{has_image_extension, is_within};
+
+    let clean = item
+        .source_path
+        .strip_prefix("file://")
+        .unwrap_or(&item.source_path);
+    let img_path = Path::new(clean);
+    if !has_image_extension(img_path) {
+        return Ok(());
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(img_path) {
+        if !meta.is_dir() {
+            // For a symlink this removes the link itself, never its target.
+            std::fs::remove_file(img_path).map_err(|e| e.to_string())?;
+        }
+    }
+
+    let (Some(stem), Some(parent)) = (
+        img_path.file_stem().and_then(|s| s.to_str()),
+        img_path.parent(),
+    ) else {
+        return Ok(());
+    };
+    let grand = parent.parent();
+    let candidates: Vec<PathBuf> = match item.source_format {
+        DetectedFormat::YOLO { .. } => [
+            Some(parent.join(format!("{}.txt", stem))),
+            grand.map(|p| p.join("labels").join(format!("{}.txt", stem))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect(),
+        DetectedFormat::VOC { .. } => grand
+            .map(|p| p.join("Annotations").join(format!("{}.xml", stem)))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    };
+    for lbl_path in candidates {
+        let is_plain_file = std::fs::symlink_metadata(&lbl_path)
+            .map(|m| m.is_file())
+            .unwrap_or(false);
+        if is_plain_file && is_within(root, &lbl_path) {
+            let _ = std::fs::remove_file(&lbl_path);
+        }
+    }
+    Ok(())
+}
+
 fn delete_dataset_images_inner(dataset: &mut UnifiedDataset, image_ids: &[u64], delete_files: bool) -> Result<(), String> {
     if image_ids.is_empty() {
         return Err("No images specified".to_string());
@@ -737,34 +801,9 @@ fn delete_dataset_images_inner(dataset: &mut UnifiedDataset, image_ids: &[u64], 
     dataset.images = kept;
 
     if delete_files {
+        let root = PathBuf::from(dataset.info.path.trim());
         for item in &removed {
-            let clean = item
-                .source_path
-                .strip_prefix("file://")
-                .unwrap_or(&item.source_path);
-            let img_path = Path::new(clean);
-            if img_path.exists() {
-                std::fs::remove_file(img_path).map_err(|e| e.to_string())?;
-            }
-            if let (Some(stem), Some(parent)) = (
-                img_path.file_stem().and_then(|s| s.to_str()),
-                img_path.parent(),
-            ) {
-                let candidates = [
-                    Some(parent.join(format!("{}.txt", stem))),
-                    parent
-                        .parent()
-                        .map(|p| p.join("labels").join(format!("{}.txt", stem))),
-                    parent
-                        .parent()
-                        .map(|p| p.join("Annotations").join(format!("{}.xml", stem))),
-                ];
-                for lbl_path in candidates.into_iter().flatten() {
-                    if lbl_path.exists() {
-                        let _ = std::fs::remove_file(lbl_path);
-                    }
-                }
-            }
+            delete_image_files(&root, item)?;
         }
     }
 
@@ -1526,6 +1565,112 @@ mod tests {
         assert_eq!(dataset.info.total_annotations, 1);
         assert_eq!(dataset.info.class_distribution.get("cat"), None);
         assert_eq!(dataset.info.class_distribution.get("dog"), Some(&1));
+    }
+
+    #[test]
+    fn delete_files_never_touches_non_images_or_files_outside_dataset() {
+        let base = std::env::temp_dir().join(format!("dm_delete_guard_{}", uuid::Uuid::new_v4()));
+        let root = base.join("dataset");
+        let images_dir = root.join("images");
+        std::fs::create_dir_all(&images_dir).unwrap();
+        // Victim files a malicious annotation file points at.
+        let secret = base.join("secret.txt");
+        std::fs::write(&secret, b"secret").unwrap();
+        let outside_dir = base.join("other");
+        std::fs::create_dir_all(outside_dir.join("labels")).unwrap();
+        std::fs::create_dir_all(outside_dir.join("imgs")).unwrap();
+        let outside_img = outside_dir.join("imgs").join("notes.jpg");
+        let outside_lbl = outside_dir.join("labels").join("notes.txt");
+        std::fs::write(&outside_img, b"img").unwrap();
+        std::fs::write(&outside_lbl, b"user notes").unwrap();
+        // COCO image whose stem collides with an unrelated user text file.
+        let coco_img = images_dir.join("readme.jpg");
+        let unrelated = images_dir.join("readme.txt");
+        std::fs::write(&coco_img, b"img").unwrap();
+        std::fs::write(&unrelated, b"keep me").unwrap();
+
+        let mk = |id: u64, path: &Path, fmt: DetectedFormat| UnifiedImage {
+            id,
+            file_name: "x.jpg".to_string(),
+            width: 10,
+            height: 10,
+            annotations: vec![],
+            source_format: fmt,
+            source_path: path.to_string_lossy().to_string(),
+        };
+        let coco = || DetectedFormat::COCO { annotation_file: String::new() };
+        let mut dataset = UnifiedDataset {
+            info: DatasetInfo {
+                path: root.to_string_lossy().to_string(),
+                ..DatasetInfo::default()
+            },
+            images: vec![
+                mk(1, &secret, coco()),
+                mk(2, &outside_img, DetectedFormat::YOLO { classes_file: None }),
+                mk(3, &coco_img, coco()),
+            ],
+            categories: vec![],
+        };
+
+        delete_dataset_images_inner(&mut dataset, &[1, 2, 3], true).unwrap();
+
+        let secret_exists = secret.exists();
+        let outside_lbl_exists = outside_lbl.exists();
+        let outside_img_exists = outside_img.exists();
+        let unrelated_exists = unrelated.exists();
+        let coco_img_exists = coco_img.exists();
+        let _ = std::fs::remove_dir_all(&base);
+
+        assert!(secret_exists, "non-image file must never be deleted");
+        assert!(outside_lbl_exists, "labels outside the dataset root must not be deleted");
+        assert!(!outside_img_exists, "the image itself is still removed");
+        assert!(unrelated_exists, "COCO datasets have no per-image .txt sidecars");
+        assert!(!coco_img_exists);
+        assert!(dataset.images.is_empty());
+    }
+
+    #[test]
+    fn security_config_stays_locked_down() {
+        let conf: serde_json::Value =
+            serde_json::from_str(include_str!("../tauri.conf.json")).unwrap();
+        let sec = &conf["app"]["security"];
+        let csp = sec["csp"].as_str().unwrap();
+        let script_src = csp
+            .split(';')
+            .map(str::trim)
+            .find(|d| d.starts_with("script-src"))
+            .expect("CSP must define script-src");
+        assert!(!script_src.contains("unsafe-inline") && !script_src.contains("unsafe-eval"));
+        assert!(csp.contains("object-src 'none'"));
+
+        // The asset protocol must not expose the whole disk to the webview: only images.
+        let allow = sec["assetProtocol"]["scope"]["allow"].as_array().expect("scope.allow list");
+        assert!(!allow.is_empty());
+        for pattern in allow {
+            let pattern = pattern.as_str().unwrap();
+            assert!(pattern.starts_with("**/*.") && pattern.len() > "**/*.".len(), "{pattern}");
+        }
+
+        // An updater without a signing key must not be reachable from the webview.
+        let caps: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/default.json")).unwrap();
+        let perms: Vec<&str> = caps["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|p| p.as_str())
+            .collect();
+        let pubkey = conf["plugins"]["updater"]["pubkey"].as_str().unwrap_or("");
+        if pubkey.trim().is_empty() {
+            assert!(!perms.iter().any(|p| p.starts_with("updater:")));
+        }
+    }
+
+    #[test]
+    fn thumbnail_size_is_clamped() {
+        assert_eq!(clamp_thumbnail_size(None), 256);
+        assert_eq!(clamp_thumbnail_size(Some(0)), 1);
+        assert_eq!(clamp_thumbnail_size(Some(u32::MAX)), MAX_THUMBNAIL_SIZE);
     }
 
     #[test]

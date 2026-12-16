@@ -94,26 +94,32 @@ fn render_template(template: &str, values: &TemplateValues) -> String {
     out
 }
 
+/// Longest stem the organizer produces, so `stem + ext` stays under the shared file-name cap and
+/// the image and its label keep the same (untruncated) stem.
+const MAX_STEM_CHARS: usize = 120;
+
+/// Turns a class name / rendered template into one safe file-name component: path separators
+/// and other Windows-invalid characters become `_` (so `cat/dog` stays one folder), then the
+/// shared sanitizer handles trailing dots/spaces, device names (CON, NUL, COM1...) and length.
 fn sanitize(name: &str) -> String {
-    let mut s: String = name
+    let mapped: String = name
         .chars()
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            c if (c as u32) < 0x20 => '_',
+            c if c.is_control() => '_',
             c => c,
         })
         .collect();
+    crate::workspace::safe_path::sanitize_file_name(&mapped, "unnamed")
+}
 
-    while s.ends_with(' ') || s.ends_with('.') {
-        s.pop();
+fn sanitize_stem(stem: &str) -> String {
+    let s = sanitize(stem);
+    if s.chars().count() <= MAX_STEM_CHARS {
+        return s;
     }
-
-    let trimmed = s.trim_start().to_string();
-    if trimmed.is_empty() {
-        "unnamed".to_string()
-    } else {
-        trimmed
-    }
+    let cut: String = s.chars().take(MAX_STEM_CHARS).collect();
+    sanitize(&cut)
 }
 
 fn unique_dir(base: &Path) -> PathBuf {
@@ -263,14 +269,17 @@ pub fn organize_dataset_to_dir(
         let rendered = render_template(&config.naming_template, &values);
 
         let ext_with_dot = if ext.is_empty() { String::new() } else { format!(".{}", ext) };
+        let cut = rendered.len().saturating_sub(ext_with_dot.len());
         let stem = if !ext_with_dot.is_empty()
-            && rendered.to_lowercase().ends_with(&ext_with_dot.to_lowercase())
+            && rendered.len() >= ext_with_dot.len()
+            && rendered.is_char_boundary(cut)
+            && rendered[cut..].to_lowercase() == ext_with_dot.to_lowercase()
         {
-            rendered[..rendered.len() - ext_with_dot.len()].to_string()
+            rendered[..cut].to_string()
         } else {
             rendered.clone()
         };
-        let stem = sanitize(&stem);
+        let stem = sanitize_stem(&stem);
         let image_name = sanitize(&format!("{}{}", stem, ext_with_dot));
         let label_name = sanitize(&format!("{}.txt", stem));
 
@@ -472,6 +481,48 @@ mod tests {
             conflict_strategy: "AutoRename".to_string(),
             dry_run,
         }
+    }
+
+    #[test]
+    fn sanitize_handles_windows_reserved_and_trailing_chars() {
+        for raw in ["CON", "prn", "Aux", "NUL", "COM1", "com9", "LPT1", "lpt9", "CON.", "nul ", "COM1. ."] {
+            let out = sanitize(raw);
+            assert!(out.starts_with('_'), "{raw:?} -> {out:?}");
+            assert!(!out.ends_with('.') && !out.ends_with(' '), "{raw:?} -> {out:?}");
+        }
+        assert_eq!(sanitize("cat/dog"), "cat_dog");
+        assert_eq!(sanitize("a\\b:c"), "a_b_c");
+        assert_eq!(sanitize("name. . "), "name");
+        assert_eq!(sanitize(".."), "unnamed");
+        assert_eq!(sanitize("   "), "unnamed");
+        assert_eq!(sanitize("CONSOLE"), "CONSOLE");
+        let long = sanitize_stem(&"x".repeat(500));
+        assert_eq!(long.chars().count(), MAX_STEM_CHARS);
+    }
+
+    #[test]
+    fn organize_renames_reserved_class_and_template_names() {
+        let dir = temp_dir("reserved");
+        let _ = fs::remove_dir_all(&dir);
+        let mut dataset = build_dataset(&dir);
+        for cat in dataset.categories.iter_mut() {
+            cat.name = "CON".to_string();
+        }
+        let mut cfg = config(false);
+        cfg.naming_template = "nul".to_string();
+        let out = dir.join("organized");
+        let result = organize_dataset_to_dir(dataset, cfg, &out).unwrap();
+        assert!(!result.mappings.is_empty());
+        for m in &result.mappings {
+            let p = Path::new(&m.new_path);
+            for comp in p.strip_prefix(&out).unwrap().components() {
+                let name = comp.as_os_str().to_string_lossy().to_ascii_uppercase();
+                let stem = name.split('.').next().unwrap_or("");
+                assert!(stem != "CON" && stem != "NUL", "reserved component in {}", m.new_path);
+            }
+            assert!(p.exists(), "organized file missing: {}", m.new_path);
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
