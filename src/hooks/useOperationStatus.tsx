@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useMemo, useRef, useState, ReactNode } from 'react';
+import { useI18n } from '../i18n';
 
 export interface OperationLogEntry {
   id: string;
@@ -51,6 +52,7 @@ export function OperationStatusProvider({ children }: { children: ReactNode }) {
   const onCancelRef = useRef<(() => void) | null>(null);
   const activeOpRef = useRef<ActiveOperation | null>(null);
   const seqRef = useRef(0);
+  const { t } = useI18n();
 
   const setActiveOp = useCallback((next: ActiveOperation | null | ((prev: ActiveOperation | null) => ActiveOperation | null)) => {
     setActiveOpState((prev) => {
@@ -106,12 +108,12 @@ export function OperationStatusProvider({ children }: { children: ReactNode }) {
       cancelFn();
     }
     if (current) {
-      pushLog(`${current.label} (cancelled)`, 'warn');
+      pushLog(t('op.cancelledLabel', { label: current.label }), 'warn');
     } else {
-      pushLog('Operation cancelled', 'warn');
+      pushLog(t('op.cancelled'), 'warn');
     }
     setActiveOp(null);
-  }, [pushLog, setActiveOp]);
+  }, [pushLog, setActiveOp, t]);
 
   const value = useMemo<OperationStatusContextValue>(() => ({
     activeOp,

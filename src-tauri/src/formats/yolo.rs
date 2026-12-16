@@ -57,9 +57,14 @@ pub fn parse_yolo_dataset(
     let kpt_shape = yaml_meta.kpt_shape;
 
     // Discover label directories (from detector + data.yaml split paths)
+    // The detector, `sibling_images_dir` and data.yaml resolution build the
+    // same directory with different separators (`C:\x\labels` vs
+    // `C:/x/labels`), so every de-duplication below compares `path_key`s;
+    // comparing raw strings listed each image twice.
     let mut label_dirs = detector::find_label_dirs(root);
     for extra in resolve_yaml_label_dirs(root, &yaml_meta) {
-        if !label_dirs.contains(&extra) {
+        let key = path_key(&extra);
+        if !label_dirs.iter().any(|d| path_key(d) == key) {
             label_dirs.push(extra);
         }
     }
@@ -73,7 +78,7 @@ pub fn parse_yolo_dataset(
 
     for labels_dir in &label_dirs {
         let images_dir = detector::sibling_images_dir(labels_dir);
-        let image_index = build_image_index(&images_dir);
+        let (image_index, all_images) = build_image_index(&images_dir);
 
         let entries: Vec<PathBuf> = WalkDir::new(labels_dir)
             .into_iter()
@@ -96,9 +101,17 @@ pub fn parse_yolo_dataset(
             .par_iter()
             .filter_map(|label_path| {
                 let stem = label_path.file_stem().and_then(|s| s.to_str())?;
-                let image_path = image_index
-                    .get(stem)
-                    .cloned()
+                // `labels/val/img1.txt` belongs to `images/val/img1.*`. Looking
+                // up by stem alone matched `images/train/img1.*` when two
+                // splits share a file name, dropping one image and attaching
+                // its boxes to the other.
+                let mirrored = label_path
+                    .parent()
+                    .and_then(|dir| dir.strip_prefix(labels_dir).ok())
+                    .map(|rel| images_dir.join(rel))
+                    .and_then(|dir| find_image_in_dir(&dir, stem));
+                let image_path = mirrored
+                    .or_else(|| image_index.get(stem).cloned())
                     .or_else(|| find_image_file(&images_dir, stem))
                     .or_else(|| find_image_file(labels_dir, stem))?;
 
@@ -147,16 +160,18 @@ pub fn parse_yolo_dataset(
         );
 
         for img in parsed.drain(..) {
-            if seen_paths.insert(img.source_path.clone()) {
+            if seen_paths.insert(path_key(Path::new(&img.source_path))) {
                 images.push(img);
             }
         }
 
-        let mut extra_paths: Vec<PathBuf> = image_index.into_values().collect();
+        // Images without a label file. Use every image, not the stem index,
+        // which keeps only one of several same-named files.
+        let mut extra_paths = all_images;
         extra_paths.sort();
         for img_path in extra_paths {
             let norm = normalize_path(&img_path);
-            if !seen_paths.insert(norm.clone()) {
+            if !seen_paths.insert(path_key(&img_path)) {
                 continue;
             }
             let Ok((width, height)) = get_image_dimensions(&img_path) else {
@@ -313,10 +328,11 @@ pub fn write_yolo_dataset(
     Ok(())
 }
 
-fn build_image_index(images_dir: &Path) -> HashMap<String, PathBuf> {
+fn build_image_index(images_dir: &Path) -> (HashMap<String, PathBuf>, Vec<PathBuf>) {
     let mut index = HashMap::new();
+    let mut all = Vec::new();
     if !images_dir.is_dir() {
-        return index;
+        return (index, all);
     }
     for entry in WalkDir::new(images_dir)
         .into_iter()
@@ -332,11 +348,39 @@ fn build_image_index(images_dir: &Path) -> HashMap<String, PathBuf> {
         if !is_image {
             continue;
         }
+        all.push(path.to_path_buf());
         if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
             index.entry(stem.to_string()).or_insert_with(|| path.to_path_buf());
         }
     }
-    index
+    (index, all)
+}
+
+/// Image `<stem>.<ext>` directly inside `dir` (no recursion).
+fn find_image_in_dir(dir: &Path, stem: &str) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    for ext in IMAGE_EXTS {
+        for e in [ext.to_string(), ext.to_ascii_uppercase()] {
+            let candidate = dir.join(format!("{}.{}", stem, e));
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Comparison key for paths that may differ only in separators, a `\\?\`
+/// prefix or (on Windows) letter case.
+fn path_key(path: &Path) -> String {
+    let s = normalize_path(path).replace('\\', "/");
+    if cfg!(windows) {
+        s.to_lowercase()
+    } else {
+        s
+    }
 }
 
 fn find_yaml_candidates(root: &Path, classes_file: Option<&str>) -> Vec<PathBuf> {

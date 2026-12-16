@@ -381,6 +381,9 @@ const zh: Record<string, string> = {
 
   'ws.openFile': 'Open File / ZIP',
   'ws.selectFileTitle': 'Select Dataset File (ZIP, data.yaml, Parquet, Arrow, COCO JSON)',
+  'ws.openFailed': '无法打开数据集：{error}',
+  'op.cancelledLabel': '{label}（已请求取消）',
+  'op.cancelled': '操作已取消',
   'conv.fmt.hf': 'data/train-00000-of-00001.parquet + dataset_info.json',
   'conv.note.hf': 'Writes embedded images and annotations (Det/Seg/OBB/Pose) in Hugging Face Parquet format.',
   'conv.exportZip': 'Export as ZIP',

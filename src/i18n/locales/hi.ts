@@ -381,6 +381,9 @@ const hi: Record<string, string> = {
 
   'ws.openFile': 'Open File / ZIP',
   'ws.selectFileTitle': 'Select Dataset File (ZIP, data.yaml, Parquet, Arrow, COCO JSON)',
+  'ws.openFailed': 'डेटासेट नहीं खुल सका: {error}',
+  'op.cancelledLabel': '{label} (रद्द करने का अनुरोध किया गया)',
+  'op.cancelled': 'कार्रवाई रद्द की गई',
   'conv.fmt.hf': 'data/train-00000-of-00001.parquet + dataset_info.json',
   'conv.note.hf': 'Writes embedded images and annotations (Det/Seg/OBB/Pose) in Hugging Face Parquet format.',
   'conv.exportZip': 'Export as ZIP',

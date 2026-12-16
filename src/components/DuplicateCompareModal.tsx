@@ -249,6 +249,9 @@ export default function DuplicateCompareModal({
   const [showBoxes, setShowBoxes] = useState<boolean>(true);
   const [deleting, setDeleting] = useState<boolean>(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  // Deleting is permanent (image + label files), so both the button and the
+  // Delete key only open a confirmation; Enter confirms, Escape cancels.
+  const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
 
   useEffect(() => {
     if (clusters.length === 0) {
@@ -329,6 +332,7 @@ export default function DuplicateCompareModal({
       setDeleteError(err instanceof Error ? err.message : String(err));
     } finally {
       setDeleting(false);
+      setConfirmDelete(false);
     }
   }, [currentCopyId, deleting, onDeleteCopy]);
 
@@ -345,6 +349,18 @@ export default function DuplicateCompareModal({
         return;
       }
 
+      if (confirmDelete) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (deleting) return;
+        if (e.key === 'Escape') {
+          setConfirmDelete(false);
+        } else if (e.key === 'Enter') {
+          void handleDeleteCurrentCopy();
+        }
+        return;
+      }
+
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         e.stopPropagation();
@@ -357,7 +373,8 @@ export default function DuplicateCompareModal({
         if (!deleting) {
           e.preventDefault();
           e.stopPropagation();
-          void handleDeleteCurrentCopy();
+          setDeleteError(null);
+          setConfirmDelete(true);
         }
       } else if (e.key === 'Escape') {
         e.preventDefault();
@@ -368,7 +385,7 @@ export default function DuplicateCompareModal({
 
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [deleting, handleDeleteCurrentCopy, handleNextCopy, handlePrevCopy, onClose]);
+  }, [confirmDelete, deleting, handleDeleteCurrentCopy, handleNextCopy, handlePrevCopy, onClose]);
 
   if (!cluster) {
     return null;
@@ -454,7 +471,7 @@ export default function DuplicateCompareModal({
               type="button"
               onClick={onClose}
               className="icon-btn"
-              aria-label="Close"
+              aria-label={t('exp.close')}
             >
               <X size={15} strokeWidth={1.75} />
             </button>
@@ -536,7 +553,7 @@ export default function DuplicateCompareModal({
                     onClick={handlePrevCopy}
                     disabled={dupIds.length <= 1}
                     className="icon-btn h-[24px] w-[24px] disabled:opacity-40 disabled:pointer-events-none"
-                    aria-label="Previous"
+                    aria-label={t('exp.previous')}
                   >
                     <ChevronLeft size={14} strokeWidth={1.75} />
                   </button>
@@ -551,7 +568,7 @@ export default function DuplicateCompareModal({
                     onClick={handleNextCopy}
                     disabled={dupIds.length <= 1}
                     className="icon-btn h-[24px] w-[24px] disabled:opacity-40 disabled:pointer-events-none"
-                    aria-label="Next"
+                    aria-label={t('exp.next')}
                   >
                     <ChevronRight size={14} strokeWidth={1.75} />
                   </button>
@@ -571,7 +588,10 @@ export default function DuplicateCompareModal({
 
                 <button
                   type="button"
-                  onClick={() => void handleDeleteCurrentCopy()}
+                  onClick={() => {
+                setDeleteError(null);
+                setConfirmDelete(true);
+              }}
                   disabled={deleting || currentCopyId == null}
                   className="btn-danger h-[24px] px-2 text-[11.5px]"
                 >
@@ -592,7 +612,7 @@ export default function DuplicateCompareModal({
                   type="button"
                   onClick={() => setDeleteError(null)}
                   className="icon-btn h-[20px] w-[20px] shrink-0"
-                  aria-label="Dismiss"
+                  aria-label={t('exp.close')}
                 >
                   <X size={12} strokeWidth={1.75} />
                 </button>
@@ -645,6 +665,49 @@ export default function DuplicateCompareModal({
           {t('dash.quality.navHint')}
         </div>
       </div>
+
+      {confirmDelete && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4"
+          onClick={() => {
+            if (!deleting) setConfirmDelete(false);
+          }}
+        >
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-label={t('exp.deleteConfirmTitle')}
+            className="bg-[var(--surface)] border border-[var(--border-strong)] rounded-[6px] max-w-md w-full p-5 shadow-md"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-[14px] font-semibold text-[var(--text)]">
+              {t('exp.deleteConfirmTitle')}
+            </h3>
+            <p className="mt-2 text-[12.5px] text-[var(--text-secondary)] break-words">
+              {t('exp.deleteConfirmDesc', { name: copyName })}
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(false)}
+                disabled={deleting}
+                className="btn-secondary"
+              >
+                {t('exp.cancel')}
+              </button>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => void handleDeleteCurrentCopy()}
+                disabled={deleting}
+                className="btn-danger"
+              >
+                {deleting ? t('exp.deleting') : t('exp.confirmDelete')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -443,8 +443,10 @@ fn find_primary_class(image: &UnifiedImage) -> u64 {
     for ann in &image.annotations {
         *class_counts.entry(ann.category_id).or_insert(0) += 1;
     }
+    // Ties (one box each of two classes) must not depend on HashMap
+    // iteration order, or the same seed gives a different split each run.
     class_counts.into_iter()
-        .max_by_key(|(_, count)| *count)
+        .max_by_key(|(id, count)| (*count, std::cmp::Reverse(*id)))
         .map(|(id, _)| id)
         .unwrap_or(0)
 }

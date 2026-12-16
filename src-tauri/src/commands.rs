@@ -759,6 +759,7 @@ fn delete_image_files(root: &Path, item: &crate::formats::unified::UnifiedImage)
         DetectedFormat::YOLO { .. } => [
             Some(parent.join(format!("{}.txt", stem))),
             grand.map(|p| p.join("labels").join(format!("{}.txt", stem))),
+            mirrored_yolo_label_path(img_path),
         ]
         .into_iter()
         .flatten()
@@ -872,6 +873,26 @@ pub(crate) fn recalculate_dataset_stats(dataset: &mut UnifiedDataset) {
         .or_else(|| crate::formats::unified::infer_kpt_shape(&dataset.images));
 }
 
+/// YOLO label file that mirrors an image under the nearest `images` ancestor:
+/// `root/images/train/a.jpg` -> `root/labels/train/a.txt` and
+/// `root/train/images/a.jpg` -> `root/train/labels/a.txt`.
+fn mirrored_yolo_label_path(img_path: &Path) -> Option<PathBuf> {
+    let stem = img_path.file_stem()?.to_str()?;
+    let parent = img_path.parent()?;
+    for ancestor in parent.ancestors().take(4) {
+        let is_images = ancestor
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("images"))
+            .unwrap_or(false);
+        if is_images {
+            let rel = parent.strip_prefix(ancestor).ok()?;
+            return Some(ancestor.parent()?.join("labels").join(rel).join(format!("{}.txt", stem)));
+        }
+    }
+    None
+}
+
 fn resolve_yolo_label_path(source_path: &str) -> Result<PathBuf, String> {
     let clean = source_path.strip_prefix("file://").unwrap_or(source_path);
     let img_path = Path::new(clean);
@@ -884,22 +905,25 @@ fn resolve_yolo_label_path(source_path: &str) -> Result<PathBuf, String> {
         .parent()
         .ok_or_else(|| format!("Invalid image path (missing parent directory): {}", source_path))?;
 
-    if parent
-        .file_name()
-        .and_then(|s| s.to_str())
-        .map(|s| s.eq_ignore_ascii_case("images"))
-        .unwrap_or(false)
-    {
-        let labels_dir = parent.parent().unwrap_or_else(|| Path::new("")).join("labels");
-        if !labels_dir.exists() {
-            std::fs::create_dir_all(&labels_dir).map_err(|e| e.to_string())?;
-        }
-        return Ok(labels_dir.join(format!("{}.txt", stem)));
+    // Ultralytics split layout `images/train/a.jpg` keeps its label in
+    // `labels/train/a.txt`. Saving next to the image instead (the old
+    // behaviour for that layout) left the real label untouched, so edits
+    // vanished when the dataset was reopened.
+    let mirrored = mirrored_yolo_label_path(img_path);
+    if let Some(m) = mirrored.as_ref().filter(|m| m.is_file()) {
+        return Ok(m.clone());
     }
 
     let same_dir_txt = parent.join(format!("{}.txt", stem));
     if same_dir_txt.exists() {
         return Ok(same_dir_txt);
+    }
+
+    if let Some(m) = mirrored {
+        if let Some(dir) = m.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        return Ok(m);
     }
 
     if let Some(sibling_labels) = parent.parent().map(|p| p.join("labels")).filter(|p| p.exists()) {
@@ -1823,6 +1847,48 @@ mod tests {
         assert_eq!(disk_after_clear, "");
         assert_eq!(dataset.info.total_annotations, 0);
         assert!(missing_res.is_err());
+    }
+
+    #[test]
+    fn yolo_split_layout_labels_are_saved_and_deleted_in_labels_split_dir() {
+        let root = std::env::temp_dir().join(format!("dm_split_layout_{}", uuid::Uuid::new_v4()));
+        let img = root.join("images").join("val").join("a.jpg");
+        let lbl = root.join("labels").join("val").join("a.txt");
+        std::fs::create_dir_all(img.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(lbl.parent().unwrap()).unwrap();
+        std::fs::write(&img, b"img").unwrap();
+        std::fs::write(&lbl, "0 0.5 0.5 0.1 0.1\n").unwrap();
+
+        let resolved = resolve_yolo_label_path(&img.to_string_lossy()).unwrap();
+        assert_eq!(resolved, lbl);
+
+        // A label that does not exist yet goes to labels/<split>/, not next to the image.
+        let img_b = root.join("images").join("val").join("b.jpg");
+        std::fs::write(&img_b, b"img").unwrap();
+        let resolved_b = resolve_yolo_label_path(&img_b.to_string_lossy()).unwrap();
+        assert_eq!(resolved_b, root.join("labels").join("val").join("b.txt"));
+
+        // Flat layout keeps working.
+        assert_eq!(
+            mirrored_yolo_label_path(&root.join("images").join("c.jpg")),
+            Some(root.join("labels").join("c.txt"))
+        );
+
+        let item = UnifiedImage {
+            id: 0,
+            file_name: "a.jpg".to_string(),
+            width: 10,
+            height: 10,
+            annotations: vec![],
+            source_format: DetectedFormat::YOLO { classes_file: None },
+            source_path: img.to_string_lossy().to_string(),
+        };
+        delete_image_files(&root, &item).unwrap();
+        let img_gone = !img.exists();
+        let lbl_gone = !lbl.exists();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(img_gone, "image must be deleted");
+        assert!(lbl_gone, "label in labels/<split>/ must be deleted with its image");
     }
 
     #[test]

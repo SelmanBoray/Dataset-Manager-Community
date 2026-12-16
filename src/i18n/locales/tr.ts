@@ -381,6 +381,9 @@ const tr: Record<string, string> = {
 
   'ws.openFile': 'Dosya / ZIP Aç',
   'ws.selectFileTitle': 'Veri Seti Dosyası Seç (ZIP, data.yaml, Parquet, Arrow, COCO JSON)',
+  'ws.openFailed': 'Veri seti açılamadı: {error}',
+  'op.cancelledLabel': '{label} (iptal istendi)',
+  'op.cancelled': 'İşlem iptal edildi',
   'conv.fmt.hf': 'data/train-00000-of-00001.parquet + dataset_info.json',
   'conv.note.hf': 'Görselleri ve etiketleri (Det/Seg/OBB/Pose) Hugging Face Parquet formatında gömülü olarak yazar.',
   'conv.exportZip': 'ZIP olarak paketle',

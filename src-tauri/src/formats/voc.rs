@@ -187,10 +187,10 @@ pub fn write_voc_dataset(dataset: &UnifiedDataset, output_dir: &Path) -> Result<
                     truncated: 0,
                     difficult: if ann.iscrowd { 1 } else { 0 },
                     bndbox: VocBndBoxOut {
-                        xmin: xmin.clamp(0.0, image.width as f32) as u32,
-                        ymin: ymin.clamp(0.0, image.height as f32) as u32,
-                        xmax: xmax.clamp(0.0, image.width as f32) as u32,
-                        ymax: ymax.clamp(0.0, image.height as f32) as u32,
+                        xmin: xmin.clamp(0.0, image.width as f32).round() as u32,
+                        ymin: ymin.clamp(0.0, image.height as f32).round() as u32,
+                        xmax: xmax.clamp(0.0, image.width as f32).round() as u32,
+                        ymax: ymax.clamp(0.0, image.height as f32).round() as u32,
                     },
                 });
             }

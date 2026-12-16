@@ -244,6 +244,9 @@ export default function BlurryReviewModal({
   const [showBoxes, setShowBoxes] = useState<boolean>(true);
   const [deleting, setDeleting] = useState<boolean>(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  // Deleting is permanent (image + label files), so both the button and the
+  // Delete key only open a confirmation; Enter confirms, Escape cancels.
+  const [confirmDelete, setConfirmDelete] = useState<boolean>(false);
 
   useEffect(() => {
     if (items.length === 0) {
@@ -297,6 +300,7 @@ export default function BlurryReviewModal({
       setDeleteError(err instanceof Error ? err.message : String(err));
     } finally {
       setDeleting(false);
+      setConfirmDelete(false);
     }
   }, [currentItem, deleting, onDeleteImage]);
 
@@ -313,6 +317,18 @@ export default function BlurryReviewModal({
         return;
       }
 
+      if (confirmDelete) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (deleting) return;
+        if (e.key === 'Escape') {
+          setConfirmDelete(false);
+        } else if (e.key === 'Enter') {
+          void handleDeleteCurrent();
+        }
+        return;
+      }
+
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         e.stopPropagation();
@@ -325,7 +341,8 @@ export default function BlurryReviewModal({
         if (!deleting) {
           e.preventDefault();
           e.stopPropagation();
-          void handleDeleteCurrent();
+          setDeleteError(null);
+          setConfirmDelete(true);
         }
       } else if (e.key === 'Escape') {
         e.preventDefault();
@@ -336,7 +353,7 @@ export default function BlurryReviewModal({
 
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [deleting, handleDeleteCurrent, handleNext, handlePrev, onClose]);
+  }, [confirmDelete, deleting, handleDeleteCurrent, handleNext, handlePrev, onClose]);
 
   if (!currentItem) {
     return null;
@@ -369,7 +386,7 @@ export default function BlurryReviewModal({
                 onClick={handlePrev}
                 disabled={items.length <= 1}
                 className="icon-btn disabled:opacity-40 disabled:pointer-events-none"
-                aria-label="Previous"
+                aria-label={t('exp.previous')}
               >
                 <ChevronLeft size={15} strokeWidth={1.75} />
               </button>
@@ -384,7 +401,7 @@ export default function BlurryReviewModal({
                 onClick={handleNext}
                 disabled={items.length <= 1}
                 className="icon-btn disabled:opacity-40 disabled:pointer-events-none"
-                aria-label="Next"
+                aria-label={t('exp.next')}
               >
                 <ChevronRight size={15} strokeWidth={1.75} />
               </button>
@@ -442,7 +459,10 @@ export default function BlurryReviewModal({
 
             <button
               type="button"
-              onClick={() => void handleDeleteCurrent()}
+              onClick={() => {
+                setDeleteError(null);
+                setConfirmDelete(true);
+              }}
               disabled={deleting}
               className="btn-danger h-[28px] px-2.5 text-[12px]"
             >
@@ -458,7 +478,7 @@ export default function BlurryReviewModal({
               type="button"
               onClick={onClose}
               className="icon-btn"
-              aria-label="Close"
+              aria-label={t('exp.close')}
             >
               <X size={15} strokeWidth={1.75} />
             </button>
@@ -472,7 +492,7 @@ export default function BlurryReviewModal({
               type="button"
               onClick={() => setDeleteError(null)}
               className="icon-btn h-[20px] w-[20px] shrink-0"
-              aria-label="Dismiss"
+              aria-label={t('exp.close')}
             >
               <X size={12} strokeWidth={1.75} />
             </button>
@@ -490,6 +510,49 @@ export default function BlurryReviewModal({
           {t('dash.quality.blurryNavHint')}
         </div>
       </div>
+
+      {confirmDelete && (
+        <div
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/70 p-4"
+          onClick={() => {
+            if (!deleting) setConfirmDelete(false);
+          }}
+        >
+          <div
+            role="alertdialog"
+            aria-modal="true"
+            aria-label={t('exp.deleteConfirmTitle')}
+            className="bg-[var(--surface)] border border-[var(--border-strong)] rounded-[6px] max-w-md w-full p-5 shadow-md"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <h3 className="text-[14px] font-semibold text-[var(--text)]">
+              {t('exp.deleteConfirmTitle')}
+            </h3>
+            <p className="mt-2 text-[12.5px] text-[var(--text-secondary)] break-words">
+              {t('exp.deleteConfirmDesc', { name: fileName })}
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmDelete(false)}
+                disabled={deleting}
+                className="btn-secondary"
+              >
+                {t('exp.cancel')}
+              </button>
+              <button
+                type="button"
+                autoFocus
+                onClick={() => void handleDeleteCurrent()}
+                disabled={deleting}
+                className="btn-danger"
+              >
+                {deleting ? t('exp.deleting') : t('exp.confirmDelete')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { open } from '@tauri-apps/plugin-dialog';
 import { buildWorkspaceInfo, useWorkspace } from './useWorkspace';
 import { useI18n } from '../i18n';
+import { useOperationStatus } from './useOperationStatus';
 import { DetectedFormat, PrepareWorkspaceResult } from '../types/dataset';
 
 interface ShellHeaderContextValue {
@@ -21,18 +22,35 @@ export function ShellHeaderProvider({ children }: { children: ReactNode }) {
   const { addWorkspace } = useWorkspace();
   const { t } = useI18n();
   const navigate = useNavigate();
+  const { pushLog, setDrawerOpen } = useOperationStatus();
+
+  // Opening a dataset is triggered from many places (Home, Ctrl+O, drag-drop,
+  // "open output" buttons). Failures used to go only to the console, so the
+  // user clicked and nothing happened. Report them in the status log and open
+  // the drawer so the reason is visible.
+  const reportOpenError = useCallback((target: string, err: unknown) => {
+    const detail = typeof err === 'string' ? err : (err as { message?: string })?.message ?? String(err);
+    pushLog(t('ws.openFailed', { error: target ? `${target} — ${detail}` : detail }), 'error');
+    setDrawerOpen(true);
+  }, [pushLog, setDrawerOpen, t]);
 
   const openDatasetPath = useCallback(async (inputPath: string) => {
     try {
       const prepared = await invoke<PrepareWorkspaceResult>('prepare_workspace', { path: inputPath });
       addWorkspace(buildWorkspaceInfo(prepared.resolvedPath, prepared.detectedFormat, prepared.displayName));
       navigate(prepared.detectedFormat.type === 'RawImages' ? '/explorer' : '/dashboard');
-    } catch {
-      const fmt = await invoke<DetectedFormat>('detect_workspace_format', { path: inputPath });
-      addWorkspace(buildWorkspaceInfo(inputPath, fmt));
-      navigate(fmt.type === 'RawImages' ? '/explorer' : '/dashboard');
+    } catch (prepareErr) {
+      try {
+        const fmt = await invoke<DetectedFormat>('detect_workspace_format', { path: inputPath });
+        addWorkspace(buildWorkspaceInfo(inputPath, fmt));
+        navigate(fmt.type === 'RawImages' ? '/explorer' : '/dashboard');
+      } catch {
+        // prepare_workspace's message is the more specific one (bad ZIP,
+        // unreadable file, missing folder), so surface that.
+        reportOpenError(inputPath, prepareErr);
+      }
     }
-  }, [addWorkspace, navigate]);
+  }, [addWorkspace, navigate, reportOpenError]);
 
   const openDatasetFolder = useCallback(async () => {
     try {
@@ -44,9 +62,9 @@ export function ShellHeaderProvider({ children }: { children: ReactNode }) {
         await openDatasetPath(selected);
       }
     } catch (err) {
-      console.error('Failed to pick workspace:', err);
+      reportOpenError('', err);
     }
-  }, [openDatasetPath, t]);
+  }, [openDatasetPath, reportOpenError, t]);
 
   const openDatasetFile = useCallback(async () => {
     try {
@@ -65,9 +83,9 @@ export function ShellHeaderProvider({ children }: { children: ReactNode }) {
         await openDatasetPath(selected);
       }
     } catch (err) {
-      console.error('Failed to pick dataset file:', err);
+      reportOpenError('', err);
     }
-  }, [openDatasetPath, t]);
+  }, [openDatasetPath, reportOpenError, t]);
 
   const value = useMemo<ShellHeaderContextValue>(() => ({
     headerActions,
